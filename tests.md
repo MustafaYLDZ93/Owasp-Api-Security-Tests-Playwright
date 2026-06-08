@@ -1,6 +1,6 @@
 # API Security Test Kapsamı
 
-Bu proje, **OWASP API Security Top 10 (2023)** listesindeki zafiyetlerin tamamını Playwright ile otomatik test eder. 86 test, 6 dosya ve 6 kategoride organize edilmiştir.
+Bu proje, **OWASP API Security Top 10 (2023)** listesindeki zafiyetlerin tamamını Playwright ile otomatik test eder. 106 test, 7 dosya ve 7 kategoride organize edilmiştir.
 
 ---
 
@@ -80,7 +80,36 @@ Bu proje, **OWASP API Security Top 10 (2023)** listesindeki zafiyetlerin tamamı
 
 ---
 
-## 6. Kapsam Özeti
+## 6. Input Validation
+**Dosya:** `input-validation-security.spec.ts`
+**OWASP Kapsamı:** API6 — Unrestricted Access to Sensitive Business Flows + Genel Input Güvenliği
+
+| Test | Ne Yapıyor? |
+|------|-------------|
+| SQL injection (`' OR '1'='1`) | Login alanına SQL payload göndererek bypass dener |
+| SQL injection (yorum satırı `--`) | Klasik SQL yorum satırı saldırısı |
+| NoSQL injection (`$gt`) | MongoDB operatörü ile şifreyi atlatmaya çalışır |
+| NoSQL injection (`$ne`) | `$ne: null` ile hem email hem şifreyi atlatmaya çalışır |
+| Tip karmaşası — email'e array | `["a@b.com", "c@d.com"]` göndererek tip kontrolünü zorlar |
+| Tip karmaşası — password'e object | `{ value: "pass" }` göndererek tip hatasını tetikler |
+| Tip karmaşası — email'e null | null değer gönderilerek validation test edilir |
+| Tip karmaşası — email'e sayı | `12345` göndererek string kontrolü doğrulanır |
+| 1 MB üzeri JSON body | 1.1 MB payload göndererek `413 Payload Too Large` alınır |
+| Çok uzun email (>254 karakter) | RFC limit aşımını test eder |
+| Çok uzun password (>128 karakter) | Uzunluk sınırının uygulandığını doğrular |
+| Özel karakter / null byte | Null byte içeren email reddedilmeli |
+| Unicode overlong encoding | Anormal Unicode ile bypass denenebilir mi? |
+| XSS payload — email alanı | `<script>alert(1)</script>` içeren email kabul edilmemeli |
+| Register — geçersiz email formatı | `notanemail` formatı 400 döndürmeli |
+| Register — boş password | Boş şifre ile kayıt engellenmelidir |
+| Register — eksik email alanı | Zorunlu alan kontrolü doğrulanır |
+| Sipariş miktarı negatif (`-1`) | Negatif quantity iş mantığı ihlali oluşturur |
+| Sipariş miktarı sıfır (`0`) | Sıfır adet ile sipariş engellenmelidir |
+| Sipariş miktarı string (`"banyak"`) | Sayısal alan tip kontrolü doğrulanır |
+
+---
+
+## 7. Kapsam Özeti
 
 ```
 OWASP API1  — BOLA/IDOR                 ✅  (api-security.security.spec.ts)
@@ -88,11 +117,12 @@ OWASP API2  — Broken Authentication      ✅  (jwt-advanced-attacks.spec.ts, s
 OWASP API3  — Broken Object Property     ✅  (api-security.security.spec.ts)
 OWASP API4  — Resource Consumption       ✅  (graphql-security.spec.ts, stateful-flow-security.spec.ts)
 OWASP API5  — Function Level AuthZ       ✅  (api-security.security.spec.ts)
+OWASP API6  — Business Flow / Input Val  ✅  (input-validation-security.spec.ts)
 OWASP API7  — SSRF                       ✅  (api-security.security.spec.ts)
 OWASP API8  — Security Misconfiguration  ✅  (response-analysis-security.spec.ts)
 ```
 
-**86 test, 0 sahte pozitif** — her test gerçekten saldırı simüle eder ve sunucunun doğru savunduğunu kanıtlar.
+**106 test, 0 sahte pozitif** — her test gerçekten saldırı simüle eder ve sunucunun doğru savunduğunu kanıtlar.
 
 ---
 
@@ -110,4 +140,5 @@ npx playwright test jwt-advanced-attacks.spec.ts
 npx playwright test graphql-security.spec.ts
 npx playwright test response-analysis-security.spec.ts
 npx playwright test stateful-flow-security.spec.ts
+npx playwright test input-validation-security.spec.ts
 ```

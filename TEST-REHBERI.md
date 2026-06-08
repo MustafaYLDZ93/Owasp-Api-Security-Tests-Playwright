@@ -1,7 +1,7 @@
 # OWASP API Security Test Rehberi
 
 > Playwright ile yazılmış kapsamlı API güvenlik test süiti.  
-> **86 test** · **6 dosya** · OWASP API Security Top 10 (2023) + GraphQL + JWT + Stateful + Response Analysis
+> **106 test** · **7 dosya** · OWASP API Security Top 10 (2023) + GraphQL + JWT + Stateful + Response Analysis + Input Validation
 
 ---
 
@@ -18,6 +18,7 @@
    - [jwt-advanced-attacks.spec.ts](#54-jwt-advanced-attacksspects--ileri-jwt-saldırıları--9-test)
    - [response-analysis-security.spec.ts](#55-response-analysis-securityspects--yanıt-analizi--15-test)
    - [stateful-flow-security.spec.ts](#56-stateful-flow-securityspects--durumsal-akış--10-test)
+   - [input-validation-security.spec.ts](#57-input-validation-securityspects--input-doğrulama--20-test)
 6. [Test ID Referans Tablosu](#6-test-id-referans-tablosu)
 7. [OWASP Kapsama Matrisi](#7-owasp-kapsama-matrisi)
 8. [Güvenli vs Açıklı Sunucu Karşılaştırması](#8-güvenli-vs-açıklı-sunucu-karşılaştırması)
@@ -32,7 +33,7 @@ Bu süit, bir REST API'nin OWASP API Security Top 10 (2023) kapsamında ne kadar
 
 | Mod | Komut | Beklenen Sonuç |
 |-----|-------|----------------|
-| **Güvenli API** | `npx playwright test` | 85 PASS, 1 SKIP |
+| **Güvenli API** | `npx playwright test` | 105 PASS, 1 SKIP |
 | **Açıklı API** | `npx playwright test --config=playwright.config.vulnerable.ts` | ~30+ FAIL (açıklar tespit edilir) |
 
 ### Ne Test Edilir?
@@ -43,7 +44,7 @@ OWASP API2  → Broken Authentication, JWT saldırıları (14 test)
 OWASP API3  → Mass assignment, hassas veri ifşası (3 test)
 OWASP API4  → Rate limiting, büyük payload, paralel istek (3 test)
 OWASP API5  → Admin endpoint yetkisizlik (3 test)
-OWASP API6  → Race condition, iş akışı bypass (3 test)
+OWASP API6  → Race condition, iş akışı bypass, input validation (23 test)
 OWASP API7  → SSRF (6 test)
 OWASP API8  → Güvenlik yanlış yapılandırması (4 test)
 OWASP API9  → Eski API versiyonu, iç endpoint (2 test)
@@ -52,6 +53,7 @@ GraphQL     → Introspection, depth, batching, auth (10 test)
 JWT İleri   → Algorithm confusion, claim tampering, injection (9 test)
 Yanıt Analizi → Regex tarama, timing, headers (15 test)
 Stateful    → Logout, refresh token, flow bypass (10 test)
+Input Validation → Injection, tip karmaşası, payload, boundary (20 test)
 ```
 
 ---
@@ -67,6 +69,7 @@ Owasp-Api-Security-Tests-Playwright/
 ├── jwt-advanced-attacks.spec.ts        # İleri JWT saldırı testleri
 ├── response-analysis-security.spec.ts  # Yanıt analizi testleri
 ├── stateful-flow-security.spec.ts      # Durumsal akış testleri
+├── input-validation-security.spec.ts   # Input validation testleri (20 test)
 │
 ├── playwright.config.ts                # Güvenli API konfigürasyonu (port 3000)
 ├── playwright.config.vulnerable.ts     # Açıklı API konfigürasyonu (port 3001)
@@ -148,7 +151,7 @@ cd api-server && npm install && cd ..
 ### Temel Komutlar
 
 ```bash
-# Tüm testleri güvenli API ile çalıştır (85 PASS beklenir)
+# Tüm testleri güvenli API ile çalıştır (105 PASS, 1 SKIP beklenir)
 npx playwright test
 
 # Tüm testleri açıklı API ile çalıştır (açıklar tespit edilir)
@@ -160,6 +163,7 @@ npx playwright test graphql-security.spec.ts
 npx playwright test jwt-advanced-attacks.spec.ts
 npx playwright test response-analysis-security.spec.ts
 npx playwright test stateful-flow-security.spec.ts
+npx playwright test input-validation-security.spec.ts
 npx playwright test owasp-api-top10.security.spec.ts
 
 # Belirli bir test ID'si
@@ -596,6 +600,104 @@ Tek endpoint'i değil, birbirine bağlı işlem zincirlerini test eder. Logout �
 
 ---
 
+### 5.7 `input-validation-security.spec.ts` — Input Doğrulama (20 Test)
+
+**Kapsadığı Zafiyetler:** OWASP API6 — Unrestricted Access to Sensitive Business Flows + Genel Input Güvenliği
+
+**Nedir?**  
+API'ye gönderilen her türlü girdinin doğru şekilde doğrulandığını test eder. SQL/NoSQL injection, tip karmaşası, aşırı büyük payload, özel karakter ve sınır değer testlerini kapsar.
+
+---
+
+#### SQL & NoSQL Injection (TC-INP-01 – TC-INP-04)
+
+**Nedir?** Saldırgan, kimlik doğrulama alanlarına veritabanı sorgusunu değiştirecek payload'lar göndererek sisteme yetkisiz erişmeye çalışır.
+
+| Test ID | Payload | Hedef |
+|---------|---------|-------|
+| TC-INP-01 | `' OR '1'='1` | SQL koşulunu her zaman true yapar |
+| TC-INP-02 | `admin'--` | SQL yorum satırı ile şifre kontrolünü atlar |
+| TC-INP-03 | `{ $gt: '' }` | MongoDB `$gt` operatörü ile boş string'den büyük her şifreyi kabul ettirir |
+| TC-INP-04 | `{ $ne: null }` | Hem email hem şifre için `null olmayan her şey` koşulu |
+
+```js
+// TC-INP-03: NoSQL injection örneği
+POST /api/auth/login
+{ "email": "admin@test.com", "password": { "$gt": "" } }
+// Güvensiz MongoDB sorgusu: User.findOne({ email, password: { $gt: "" } }) → true döner!
+```
+
+---
+
+#### Tip Karmaşası — Type Confusion (TC-INP-05 – TC-INP-08)
+
+**Nedir?** String beklenen alanlara farklı veri tipleri (array, object, null, number) göndererek tip kontrolü atlama veya uygulama hataları oluşturulur.
+
+| Test ID | Gönderilen Tip | Beklenen |
+|---------|---------------|----------|
+| TC-INP-05 | email → `["a@b.com", "c@d.com"]` (array) | 400 |
+| TC-INP-06 | password → `{ value: "Password123!" }` (object) | 400 |
+| TC-INP-07 | email → `null` | 400 |
+| TC-INP-08 | email → `12345` (number) | 400 |
+
+**Neden Tehlikeli?**  
+`typeof null === 'object'` gibi JavaScript tip özelliklerinden yararlanılarak doğrulama atlanabilir.
+
+---
+
+#### Büyük Payload — Payload Size (TC-INP-09 – TC-INP-11)
+
+**Nedir?** Çok büyük veya uzun girdiler sunucuyu yavaşlatabilir, bellek tüketebilir veya body parser'ı devre dışı bırakabilir.
+
+| Test ID | Test | Beklenen |
+|---------|------|----------|
+| TC-INP-09 | 1.1 MB JSON body | 413 Payload Too Large |
+| TC-INP-10 | 1000+ karakter email | 400 |
+| TC-INP-11 | 1000+ karakter password | 400 |
+
+**Sunucu Savunması:** `express.json({ limit: '1mb' })` — bu limit aşılınca Express otomatik 413 döner.
+
+---
+
+#### Özel Karakter & Encoding (TC-INP-12 – TC-INP-14)
+
+**Nedir?** Null byte, Unicode anomalileri ve XSS payload'ları ile giriş doğrulamasının atlatılması test edilir.
+
+| Test ID | Payload | Test Amacı |
+|---------|---------|-----------|
+| TC-INP-12 | Email'de null byte / boşluk | Geçersiz karakter reddedilmeli |
+| TC-INP-13 | Unicode overlong encoding (`￾`) | Anormal encoding ile bypass girişimi |
+| TC-INP-14 | `<script>alert(1)</script>@test.com` | XSS payload ham halde dönmemeli |
+
+---
+
+#### Register Endpoint Validasyonu (TC-INP-15 – TC-INP-17)
+
+**Nedir?** Kayıt endpoint'inin zorunlu alan ve format kontrollerini doğrular.
+
+| Test ID | Test | Beklenen |
+|---------|------|----------|
+| TC-INP-15 | `notanemail` formatı | 400 — geçersiz email formatı |
+| TC-INP-16 | Boş string password | 400 — password zorunlu |
+| TC-INP-17 | Email alanı gönderilmemiş | 400 — zorunlu alan eksik |
+
+---
+
+#### Negatif & Sınır Değer (TC-INP-18 – TC-INP-20)
+
+**Nedir?** İş mantığını bozmaya yönelik sayısal sınır değer testleri. Sepet ve sipariş endpoint'lerinde geçersiz miktar değerleri gönderilir.
+
+| Test ID | quantity Değeri | Beklenen |
+|---------|----------------|----------|
+| TC-INP-18 | `-1` (negatif) | 400 |
+| TC-INP-19 | `0` (sıfır) | 400 |
+| TC-INP-20 | `"banyak"` (string) | 400 |
+
+**Neden Önemli?**  
+Negatif miktar ile alışveriş yapılarak fiyat negatife çekilebilir ya da muhasebe sistemi bozulabilir.
+
+---
+
 ## 6. Test ID Referans Tablosu
 
 | Test ID | Dosya | Konu | OWASP |
@@ -681,6 +783,26 @@ Tek endpoint'i değil, birbirine bağlı işlem zincirlerini test eder. Logout �
 | TC-FLOW-STATE-08 | stateful | Checkout bypass | API6 |
 | TC-FLOW-STATE-09 | stateful | Silinmiş hesap token | API2 |
 | TC-FLOW-STATE-10 | stateful | Dondurulmuş hesap | API2 |
+| TC-INP-01 | input-validation | SQL injection — OR bypass | API6 |
+| TC-INP-02 | input-validation | SQL injection — yorum satırı | API6 |
+| TC-INP-03 | input-validation | NoSQL injection — $gt | API6 |
+| TC-INP-04 | input-validation | NoSQL injection — $ne | API6 |
+| TC-INP-05 | input-validation | Tip karmaşası — email array | API6 |
+| TC-INP-06 | input-validation | Tip karmaşası — password object | API6 |
+| TC-INP-07 | input-validation | Tip karmaşası — email null | API6 |
+| TC-INP-08 | input-validation | Tip karmaşası — email sayı | API6 |
+| TC-INP-09 | input-validation | 1 MB üzeri payload | API4 |
+| TC-INP-10 | input-validation | Uzun email (>254) | API4 |
+| TC-INP-11 | input-validation | Uzun password (>128) | API4 |
+| TC-INP-12 | input-validation | Null byte / özel karakter | API6 |
+| TC-INP-13 | input-validation | Unicode overlong encoding | API6 |
+| TC-INP-14 | input-validation | XSS payload email alanında | API10 |
+| TC-INP-15 | input-validation | Geçersiz email formatı — register | API6 |
+| TC-INP-16 | input-validation | Boş password — register | API6 |
+| TC-INP-17 | input-validation | Eksik zorunlu alan | API6 |
+| TC-INP-18 | input-validation | Negatif miktar — cart | API6 |
+| TC-INP-19 | input-validation | Sıfır miktar — cart | API6 |
+| TC-INP-20 | input-validation | String miktar — cart | API6 |
 
 ---
 
@@ -691,14 +813,14 @@ Tek endpoint'i değil, birbirine bağlı işlem zincirlerini test eder. Logout �
 | **API1** — BOLA | Nesne seviyesi yetki | 11 | bola, jwt (TC-JWT-06), response (TC-RESP-14) |
 | **API2** — Broken Auth | Kimlik doğrulama | 26 | bola, owasp-top10, graphql, jwt, response, stateful |
 | **API3** — Property Auth | Alan seviyesi yetki | 5 | owasp-top10, response |
-| **API4** — Tüketim | Kaynak tüketimi | 7 | owasp-top10, graphql |
+| **API4** — Tüketim | Kaynak tüketimi | 10 | owasp-top10, graphql, input-validation |
 | **API5** — Function Auth | Fonksiyon seviyesi yetki | 3 | owasp-top10 |
-| **API6** — Business Flow | İş akışı güvenliği | 5 | owasp-top10, stateful |
+| **API6** — Business Flow | İş akışı + input validation | 22 | owasp-top10, stateful, input-validation |
 | **API7** — SSRF | Server-side istek sahteciliği | 6 | owasp-top10 |
 | **API8** — Misconfiguration | Güvenlik yanlış yapılandırması | 16 | owasp-top10, graphql, response |
 | **API9** — Inventory | Envanter yönetimi | 2 | owasp-top10 |
-| **API10** — Unsafe Consump. | Güvensiz API tüketimi | 3 | owasp-top10 |
-| **Toplam** | | **84 aktif + 2 ek** | **6 dosya** |
+| **API10** — Unsafe Consump. | Güvensiz API tüketimi | 4 | owasp-top10, input-validation |
+| **Toplam** | | **105 PASS + 1 SKIP** | **7 dosya** |
 
 ---
 
