@@ -181,9 +181,23 @@ function isInternalUrl(rawUrl) {
 
 // ─── Routes ───────────────────────────────────────────────────────────────────
 
+// ─── Input validation helpers ─────────────────────────────────────────────────
+function isString(v) { return typeof v === 'string'; }
+function isPositiveInt(v) { return Number.isInteger(v) && v > 0; }
+
 // POST /api/auth/login
 app.post('/api/auth/login', (req, res) => {
   const { email, password } = req.body ?? {};
+
+  // TC-INP-05..08: type confusion — both fields must be plain strings
+  if (!isString(email) || !isString(password)) {
+    return res.status(400).json({ error: 'Invalid input types' });
+  }
+  // TC-INP-10..11: length limits
+  if (email.length > 254 || password.length > 128) {
+    return res.status(400).json({ error: 'Input too long' });
+  }
+
   const user = users.find(u => u.email === email && u.password === password);
 
   // Correct password: always allow and reset failed-attempt counter
@@ -457,6 +471,17 @@ app.use((err, _req, res, _next) => {
 app.post('/api/auth/register', (req, res) => {
   const { email, password, name } = req.body ?? {};
   if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+  // TC-INP-15..17: type check + email format + length
+  if (!isString(email) || !isString(password)) {
+    return res.status(400).json({ error: 'Invalid input types' });
+  }
+  if (email.length > 254 || password.length === 0 || password.length > 128) {
+    return res.status(400).json({ error: 'Invalid input length' });
+  }
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!EMAIL_RE.test(email)) {
+    return res.status(400).json({ error: 'Invalid email format' });
+  }
   if (users.find(u => u.email === email)) {
     return res.status(409).json({ error: 'Email already in use' });
   }
@@ -620,8 +645,16 @@ app.post('/api/payments', requireAuth, (req, res) => {
 const carts = new Map(); // cartId → { userId, items, checkedOut: false }
 
 app.post('/api/cart', requireAuth, (req, res) => {
+  const { productId, quantity, items } = req.body ?? {};
+  // TC-INP-18..20: quantity must be a positive integer when provided directly
+  if (quantity !== undefined) {
+    if (!isPositiveInt(quantity)) {
+      return res.status(400).json({ error: 'quantity must be a positive integer' });
+    }
+  }
   const cartId = `cart-${crypto.randomBytes(8).toString('hex')}`;
-  carts.set(cartId, { userId: req.user.id, items: req.body?.items ?? [], checkedOut: false });
+  const cartItems = items ?? (productId ? [{ productId, quantity }] : []);
+  carts.set(cartId, { userId: req.user.id, items: cartItems, checkedOut: false });
   res.status(201).json({ cartId });
 });
 
