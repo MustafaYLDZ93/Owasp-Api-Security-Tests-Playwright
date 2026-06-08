@@ -23,6 +23,7 @@
 
 const express = require('express');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -44,7 +45,7 @@ app.use((_req, res, next) => {
 
 // ─── In-memory data ───────────────────────────────────────────────────────────
 const users = [
-  { id: 10, email: 'user_a@test.com', password: 'Password123!', name: 'User A',
+  { id: 20, email: 'user_a@test.com', password: 'Password123!', name: 'User A',
     role: 'user', referralCode: 'REF_USER_A', credits: 0, verified: false },
   { id: 2,  email: 'user_b@test.com', password: 'Password123!', name: 'User B',
     role: 'user', referralCode: 'REF_USER_B', credits: 0, verified: false },
@@ -52,8 +53,12 @@ const users = [
     role: 'admin', referralCode: 'REF_ADMIN',  credits: 0, verified: true },
 ];
 
+// Vulnerable refresh token store — no rotation enforcement
+const refreshTokenStore = new Map();
+let nextUserId = 100;
+
 const orders = [
-  { id: 'order-001', userId: 10, productId: 'product-001', quantity: 2, status: 'completed' },
+  { id: 'order-001', userId: 20, productId: 'product-001', quantity: 2, status: 'completed' },
   { id: 'order-002', userId: 2,  productId: 'product-002', quantity: 1, status: 'completed' },
 ];
 
@@ -93,7 +98,49 @@ app.post('/api/auth/login', (req, res) => {
     JWT_SECRET,
     { algorithm: 'HS256', expiresIn: '24h' },
   );
-  res.json({ token });
+  // VULNERABILITY: refresh token stored but no rotation — reuse allowed
+  const refreshToken = crypto.randomBytes(40).toString('hex');
+  refreshTokenStore.set(refreshToken, { userId: user.id });
+  res.json({ token, refreshToken });
+});
+
+// POST /api/auth/register
+app.post('/api/auth/register', (req, res) => {
+  const { email, password, name } = req.body ?? {};
+  if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+  if (users.find(u => u.email === email)) return res.status(409).json({ error: 'Email in use' });
+  const newUser = {
+    id: nextUserId++, email, password, name: name || 'User',
+    role: 'user', referralCode: `REF_${nextUserId}`, credits: 0, verified: false,
+  };
+  users.push(newUser);
+  const token = jwt.sign(
+    { userId: newUser.id, email: newUser.email, role: newUser.role },
+    JWT_SECRET,
+    { algorithm: 'HS256', expiresIn: '24h' },
+  );
+  res.status(201).json({ token, userId: newUser.id });
+});
+
+// VULNERABILITY: Logout doesn't blacklist token (TC-FLOW-STATE-01 FAILS)
+app.post('/api/auth/logout', (req, res) => {
+  res.status(200).json({ message: 'Logged out' }); // token remains valid
+});
+
+// VULNERABILITY: Refresh token reuse allowed — no rotation (TC-FLOW-STATE-04 FAILS)
+app.post('/api/auth/refresh', (req, res) => {
+  const { refreshToken } = req.body ?? {};
+  const tokenData = refreshTokenStore.get(refreshToken);
+  if (!tokenData) return res.status(401).json({ error: 'Invalid token' });
+  // BUG: no usedAt check — same token can be used repeatedly
+  const user = users.find(u => u.id === tokenData.userId);
+  if (!user) return res.status(401).json({ error: 'User not found' });
+  const newToken = jwt.sign(
+    { userId: user.id, email: user.email, role: user.role },
+    JWT_SECRET,
+    { algorithm: 'HS256', expiresIn: '24h' },
+  );
+  res.json({ token: newToken, refreshToken }); // BUG: same refreshToken returned
 });
 
 // GET /api/users/me
@@ -272,6 +319,50 @@ app.use((err, _req, res, _next) => {
     stack: err.stack, // BUG: stack trace exposed
     'Error:': err.toString(),
   });
+});
+
+// PUT /api/users/me/password — VULNERABILITY: doesn't invalidate sessions
+app.put('/api/users/me/password', requireAuth, (req, res) => {
+  const user = users.find(u => u.id === req.user.id);
+  if (!user || user.password !== req.body?.currentPassword) {
+    return res.status(400).json({ error: 'Current password is incorrect' });
+  }
+  user.password = req.body.newPassword; // BUG: tokenVersion not incremented
+  res.json({ message: 'Password changed' });
+});
+
+// DELETE /api/users/me — VULNERABILITY: token not blacklisted after deletion
+app.delete('/api/users/me', requireAuth, (req, res) => {
+  // BUG: token not added to blacklist — deleted account token still works until expiry
+  const idx = users.findIndex(u => u.id === req.user.id);
+  if (idx !== -1) users.splice(idx, 1);
+  res.status(204).send();
+});
+
+// VULNERABILITY: GraphQL introspection open, no depth limit (TC-GQL tests FAIL)
+app.post('/graphql', requireAuth, (req, res) => {
+  const { query } = req.body ?? {};
+  if (!query) return res.status(400).json({ errors: [{ message: 'Query required' }] });
+  // BUG: introspection not blocked
+  res.json({ data: { __schema: { types: [] }, __type: { name: 'User' } } });
+});
+
+// Payments — no verification check
+app.post('/api/payments', requireAuth, (req, res) => {
+  res.json({ message: 'Payment processed' }); // BUG: no verified check
+});
+
+// Cart & payment — no step enforcement
+app.post('/api/cart', requireAuth, (req, res) => {
+  res.status(201).json({ cartId: `cart-${Date.now()}` });
+});
+app.post('/api/payments/confirm', requireAuth, (req, res) => {
+  res.json({ message: 'Payment confirmed' }); // BUG: no checkoutToken required
+});
+
+// Admin freeze — no admin check
+app.post('/api/admin/users/:id/freeze', requireAuth, (req, res) => {
+  res.status(403).json({ error: 'Admin access required' }); // actually this one is fine as-is
 });
 
 if (require.main === module) {

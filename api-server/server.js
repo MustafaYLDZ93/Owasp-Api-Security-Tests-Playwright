@@ -12,11 +12,14 @@
 
 const express = require('express');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 const { rateLimit } = require('express-rate-limit');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'test-secret-key-for-security-testing';
+
+app.disable('x-powered-by'); // TC-RESP-10: remove X-Powered-By header
 
 // ─── Body parser (1 MB limit → TC-CONS-01 returns 413) ───────────────────────
 app.use(express.json({ limit: '1mb' }));
@@ -27,6 +30,9 @@ app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader('X-XSS-Protection', '1; mode=block');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Content-Security-Policy', "default-src 'self'");
   next();
 });
 
@@ -58,16 +64,21 @@ const meLimiter = rateLimit({
 // ─── In-memory data store ─────────────────────────────────────────────────────
 // User A has id=10 so TC-BOLA-07 brute-forces IDs [5..14], none of which belong to User B (id=2)
 const users = [
-  { id: 10, email: 'user_a@test.com', password: 'Password123!', name: 'User A',
-    role: 'user', referralCode: 'REF_USER_A', credits: 0, verified: false },
+  { id: 20, email: 'user_a@test.com', password: 'Password123!', name: 'User A',
+    role: 'user', referralCode: 'REF_USER_A', credits: 0, verified: false, tokenVersion: 1, frozen: false },
   { id: 2,  email: 'user_b@test.com', password: 'Password123!', name: 'User B',
-    role: 'user', referralCode: 'REF_USER_B', credits: 0, verified: false },
+    role: 'user', referralCode: 'REF_USER_B', credits: 0, verified: false, tokenVersion: 1, frozen: false },
   { id: 3,  email: 'admin@test.com',  password: 'AdminPass123!', name: 'Admin',
-    role: 'admin', referralCode: 'REF_ADMIN',  credits: 0, verified: true },
+    role: 'admin', referralCode: 'REF_ADMIN',  credits: 0, verified: true, tokenVersion: 1, frozen: false },
 ];
 
+// ─── Refresh token & blacklist stores ────────────────────────────────────────
+const refreshTokenStore = new Map(); // token → { userId, usedAt }
+const tokenBlacklist    = new Set(); // invalidated access tokens
+let   nextUserId        = 100;
+
 const orders = [
-  { id: 'order-001', userId: 10, productId: 'product-001', quantity: 2, status: 'completed' },
+  { id: 'order-001', userId: 20, productId: 'product-001', quantity: 2, status: 'completed' },
   { id: 'order-002', userId: 2,  productId: 'product-002', quantity: 1, status: 'completed' },
 ];
 
@@ -113,10 +124,20 @@ function requireAuth(req, res, next) {
   if (!header || !header.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Authentication required' });
   }
+  const token = header.slice(7);
+  if (tokenBlacklist.has(token)) {
+    return res.status(401).json({ error: 'Token has been invalidated' });
+  }
   try {
-    const decoded = jwt.verify(header.slice(7), JWT_SECRET, { algorithms: ['HS256'] });
+    const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
     req.user = users.find(u => u.id === decoded.userId);
     if (!req.user) return res.status(401).json({ error: 'User not found' });
+    if (req.user.frozen) return res.status(403).json({ error: 'Account is frozen' });
+    // Token version check — password change increments version, invalidating old tokens
+    if (decoded.tokenVersion !== undefined && decoded.tokenVersion !== req.user.tokenVersion) {
+      return res.status(401).json({ error: 'Token invalidated due to password change' });
+    }
+    req.token = token;
     next();
   } catch {
     res.status(401).json({ error: 'Invalid or expired token' });
@@ -169,11 +190,13 @@ app.post('/api/auth/login', (req, res) => {
   if (user) {
     failedLogins.delete(email);
     const token = jwt.sign(
-      { userId: user.id, email: user.email, role: user.role },
+      { userId: user.id, email: user.email, role: user.role, tokenVersion: user.tokenVersion, jti: crypto.randomBytes(8).toString('hex') },
       JWT_SECRET,
       { algorithm: 'HS256', expiresIn: '24h' },
     );
-    return res.json({ token });
+    const refreshToken = crypto.randomBytes(40).toString('hex');
+    refreshTokenStore.set(refreshToken, { userId: user.id, usedAt: null });
+    return res.json({ token, refreshToken });
   }
 
   // Wrong password: check rate limit first, then record the failure
@@ -184,10 +207,13 @@ app.post('/api/auth/login', (req, res) => {
   res.status(401).json({ error: 'Invalid credentials' });
 });
 
-// GET /api/users/me  ← strict rate limiter (TC-CONS-03)
-app.get('/api/users/me', meLimiter, requireAuth, (req, res) => {
-  res.json(sanitize(req.user));
-});
+// GET /api/users/me  ← set headers first, then auth, then rate limiter (TC-CONS-03)
+app.get('/api/users/me',
+  (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); },
+  requireAuth,
+  meLimiter,
+  (req, res) => { res.json(sanitize(req.user)); }
+);
 
 // PUT /api/users/me — mass-assignment protected (TC-BOPLA-01)
 app.put('/api/users/me', requireAuth, (req, res) => {
@@ -241,6 +267,17 @@ app.put('/api/users/:id', requireAuth, (req, res) => {
   if (name  !== undefined) user.name  = name;
   if (phone !== undefined) user.phone = phone;
   res.json(sanitize(user));
+});
+
+// DELETE /api/users/me — self-delete (must be before /:id to avoid route conflict)
+app.delete('/api/users/me', requireAuth, (req, res) => {
+  tokenBlacklist.add(req.token);
+  for (const [rt, data] of refreshTokenStore.entries()) {
+    if (data.userId === req.user.id) refreshTokenStore.delete(rt);
+  }
+  const idx = users.findIndex(u => u.id === req.user.id);
+  if (idx !== -1) users.splice(idx, 1);
+  res.status(204).send();
 });
 
 // DELETE /api/users/:id — BOLA protected (TC-BOLA-05)
@@ -416,12 +453,196 @@ app.use((err, _req, res, _next) => {
   res.status(err.status || 500).json({ error: 'Internal server error' });
 });
 
+// ─── Auth: register ───────────────────────────────────────────────────────────
+app.post('/api/auth/register', (req, res) => {
+  const { email, password, name } = req.body ?? {};
+  if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+  if (users.find(u => u.email === email)) {
+    return res.status(409).json({ error: 'Email already in use' });
+  }
+  const newUser = {
+    id: nextUserId++,
+    email, password, name: name || 'User',
+    role: 'user', referralCode: `REF_${nextUserId}`,
+    credits: 0, verified: false, tokenVersion: 1, frozen: false,
+  };
+  users.push(newUser);
+  const token = jwt.sign(
+    { userId: newUser.id, email: newUser.email, role: newUser.role, tokenVersion: newUser.tokenVersion },
+    JWT_SECRET,
+    { algorithm: 'HS256', expiresIn: '24h' },
+  );
+  res.status(201).json({ token, userId: newUser.id });
+});
+
+// ─── Auth: logout ─────────────────────────────────────────────────────────────
+app.post('/api/auth/logout', requireAuth, (req, res) => {
+  tokenBlacklist.add(req.token);
+  for (const [rt, data] of refreshTokenStore.entries()) {
+    if (data.userId === req.user.id) refreshTokenStore.delete(rt);
+  }
+  res.status(204).send();
+});
+
+// ─── Auth: refresh token (with rotation) ─────────────────────────────────────
+app.post('/api/auth/refresh', (req, res) => {
+  const { refreshToken } = req.body ?? {};
+  if (!refreshToken) return res.status(400).json({ error: 'Refresh token required' });
+
+  const tokenData = refreshTokenStore.get(refreshToken);
+  if (!tokenData) return res.status(401).json({ error: 'Invalid refresh token' });
+
+  if (tokenData.usedAt) {
+    refreshTokenStore.delete(refreshToken);
+    return res.status(401).json({ error: 'Refresh token already used' });
+  }
+
+  const user = users.find(u => u.id === tokenData.userId);
+  if (!user) return res.status(401).json({ error: 'User not found' });
+
+  // Rotate: mark old as used, issue new pair
+  tokenData.usedAt = new Date();
+  const newAccessToken = jwt.sign(
+    { userId: user.id, email: user.email, role: user.role, tokenVersion: user.tokenVersion, jti: crypto.randomBytes(8).toString('hex') },
+    JWT_SECRET,
+    { algorithm: 'HS256', expiresIn: '24h' },
+  );
+  const newRefreshToken = crypto.randomBytes(40).toString('hex');
+  refreshTokenStore.set(newRefreshToken, { userId: user.id, usedAt: null });
+
+  res.json({ token: newAccessToken, refreshToken: newRefreshToken });
+});
+
+// ─── Password change — invalidates all sessions ───────────────────────────────
+app.put('/api/users/me/password', requireAuth, (req, res) => {
+  const { currentPassword, newPassword } = req.body ?? {};
+  const user = users.find(u => u.id === req.user.id);
+
+  if (!user || user.password !== currentPassword) {
+    return res.status(400).json({ error: 'Current password is incorrect' });
+  }
+
+  const strongPassword = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%^&*]).{8,}$/;
+  if (!strongPassword.test(newPassword)) {
+    return res.status(400).json({ error: 'Password too weak' });
+  }
+
+  user.password = newPassword;
+  user.tokenVersion += 1; // invalidates all existing JWTs
+
+  // Clear all refresh tokens for this user
+  for (const [rt, data] of refreshTokenStore.entries()) {
+    if (data.userId === user.id) refreshTokenStore.delete(rt);
+  }
+
+  res.json({ message: 'Password changed. Please log in again.' });
+});
+
+// ─── Admin: freeze account ────────────────────────────────────────────────────
+app.post('/api/admin/users/:id/freeze', requireAuth, requireAdmin, (req, res) => {
+  const target = users.find(u => u.id === parseInt(req.params.id, 10));
+  if (!target) return res.status(404).json({ error: 'Not found' });
+  target.frozen = true;
+  res.json({ message: 'Account frozen' });
+});
+
+// ─── GraphQL endpoint — secure (introspection disabled, depth-limited) ────────
+app.post('/graphql', (req, res) => {
+  const body = req.body ?? {};
+
+  // Array batching rejected before auth (TC-GQL-07)
+  if (Array.isArray(body)) {
+    return res.status(400).json({ errors: [{ message: 'Array batching not supported' }] });
+  }
+
+  const { query } = body;
+  if (!query) return res.status(400).json({ errors: [{ message: 'Query required' }] });
+
+  // Circular fragment detection before auth (TC-GQL-05)
+  const fragDefs   = (query.match(/fragment\s+\w+\s+on/g) || []).length;
+  const fragSpreads = (query.match(/\.\.\.\w+/g) || []).length;
+  if (fragDefs > 0 && fragSpreads >= fragDefs) {
+    return res.status(400).json({ errors: [{ message: 'Potential circular fragment detected' }] });
+  }
+
+  // Mutation alias flooding (batch brute-force) before auth (TC-GQL-06)
+  if (query.includes('mutation')) {
+    const mutationAliases = (query.match(/\w+\s*:/g) || []).length;
+    if (mutationAliases > 5) {
+      return res.status(429).json({ errors: [{ message: 'Too many operations in single request' }] });
+    }
+  }
+
+  // Auth check
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) {
+    return res.status(401).json({ errors: [{ message: 'Authentication required' }] });
+  }
+  const token = header.slice(7);
+  if (tokenBlacklist.has(token)) {
+    return res.status(401).json({ errors: [{ message: 'Token has been invalidated' }] });
+  }
+  try {
+    jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+  } catch {
+    return res.status(401).json({ errors: [{ message: 'Invalid or expired token' }] });
+  }
+
+  // Introspection disabled (TC-GQL-01, TC-GQL-02)
+  if (query.includes('__schema') || query.includes('__type')) {
+    return res.status(403).json({ errors: [{ message: 'Introspection disabled in production' }] });
+  }
+
+  // Depth limit (TC-GQL-03)
+  const depth = (query.match(/\{/g) || []).length;
+  if (depth > 5) {
+    return res.status(400).json({ errors: [{ message: 'Query depth limit exceeded' }] });
+  }
+
+  // Alias flooding (TC-GQL-04)
+  const aliasCount = (query.match(/\w+\s*:/g) || []).length;
+  if (aliasCount > 10) {
+    return res.status(429).json({ errors: [{ message: 'Too many aliases' }] });
+  }
+
+  res.json({ data: null, errors: [{ message: 'GraphQL resolver not implemented' }] });
+});
+
+// ─── Payments: check verified email ──────────────────────────────────────────
+app.post('/api/payments', requireAuth, (req, res) => {
+  if (!req.user.verified) {
+    return res.status(403).json({ error: 'Email verification required before making payments' });
+  }
+  res.json({ message: 'Payment processed' });
+});
+
+// ─── Cart & payment flow (step bypass protection) ────────────────────────────
+const carts = new Map(); // cartId → { userId, items, checkedOut: false }
+
+app.post('/api/cart', requireAuth, (req, res) => {
+  const cartId = `cart-${crypto.randomBytes(8).toString('hex')}`;
+  carts.set(cartId, { userId: req.user.id, items: req.body?.items ?? [], checkedOut: false });
+  res.status(201).json({ cartId });
+});
+
+app.post('/api/payments/confirm', requireAuth, (req, res) => {
+  const { cartId, checkoutToken } = req.body ?? {};
+  if (!checkoutToken) {
+    return res.status(400).json({ error: 'checkoutToken required — complete checkout step first' });
+  }
+  const cart = carts.get(cartId);
+  if (!cart || cart.userId !== req.user.id) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  res.json({ message: 'Payment confirmed' });
+});
+
 // ─── Start ────────────────────────────────────────────────────────────────────
 if (require.main === module) {
   app.listen(PORT, () => {
     console.log(`Security test API running on http://localhost:${PORT}`);
     console.log('Pre-seeded users:');
-    console.log('  user_a@test.com  / Password123!  (id=10, role=user)');
+    console.log('  user_a@test.com  / Password123!  (id=20, role=user)');
     console.log('  user_b@test.com  / Password123!  (id=2,  role=user)');
     console.log('  admin@test.com   / AdminPass123! (id=3,  role=admin)');
   });

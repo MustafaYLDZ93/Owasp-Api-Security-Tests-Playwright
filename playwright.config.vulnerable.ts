@@ -13,7 +13,7 @@ process.env.API_BASE_URL = 'http://localhost:3001';
 
 export default defineConfig({
   testDir: './',
-  testMatch: ['**/*.security.spec.ts'],
+  testMatch: ['**/*.security.spec.ts', '**/*-security.spec.ts', '**/*-attacks.spec.ts'],
   workers: 1,
   fullyParallel: false,
   timeout: 30_000,

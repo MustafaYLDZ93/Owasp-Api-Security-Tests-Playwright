@@ -2,7 +2,7 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './',
-  testMatch: ['**/*.security.spec.ts'],
+  testMatch: ['**/*.security.spec.ts', '**/*-security.spec.ts', '**/*-attacks.spec.ts'],
 
   // globalSetup starts the API server before tests and stops it after.
   // Works with both `npx playwright test` and the VS Code green-button runner.
