@@ -1,7 +1,7 @@
 # OWASP API Security Test Rehberi
 
 > Playwright ile yazılmış kapsamlı API güvenlik test süiti.  
-> **106 test** · **7 dosya** · OWASP API Security Top 10 (2023) + GraphQL + JWT + Stateful + Response Analysis + Input Validation
+> **136 test** · **14 dosya** · OWASP API Security Top 10 (2023) + GraphQL + JWT + Stateful + Response Analysis + Input Validation + Mass Assignment (Derin) + Shadow API + İş Mantığı + Webhook + Secrets + Rate Limit Bypass + HPP/CORS
 
 ---
 
@@ -19,6 +19,13 @@
    - [response-analysis-security.spec.ts](#55-response-analysis-securityspects--yanıt-analizi--15-test)
    - [stateful-flow-security.spec.ts](#56-stateful-flow-securityspects--durumsal-akış--10-test)
    - [input-validation-security.spec.ts](#57-input-validation-securityspects--input-doğrulama--20-test)
+   - [mass-assignment-deep.security.spec.ts](#58-mass-assignment-deepsecurityspects--mass-assignment-derin--4-test)
+   - [shadow-api-discovery.security.spec.ts](#59-shadow-api-discoverysecurityspects--shadowzombie-api-keşfi--4-test)
+   - [business-logic-abuse.security.spec.ts](#510-business-logic-abusesecurityspects--iş-mantığı-istismarı--5-test)
+   - [webhook-security.security.spec.ts](#511-webhook-securitysecurityspects--webhook-güvenliği--4-test)
+   - [secrets-exposure.security.spec.ts](#512-secrets-exposuresecurityspects--secretanahtar-ifşası--4-test)
+   - [rate-limit-bypass.security.spec.ts](#513-rate-limit-bypasssecurityspects--rate-limit-atlatma--5-test)
+   - [parameter-pollution-cors.security.spec.ts](#514-parameter-pollution-corssecurityspects--hpp--cors--4-test)
 6. [Test ID Referans Tablosu](#6-test-id-referans-tablosu)
 7. [OWASP Kapsama Matrisi](#7-owasp-kapsama-matrisi)
 8. [Güvenli vs Açıklı Sunucu Karşılaştırması](#8-güvenli-vs-açıklı-sunucu-karşılaştırması)
@@ -33,8 +40,10 @@ Bu süit, bir REST API'nin OWASP API Security Top 10 (2023) kapsamında ne kadar
 
 | Mod | Komut | Beklenen Sonuç |
 |-----|-------|----------------|
-| **Güvenli API** | `npx playwright test` | 105 PASS, 1 SKIP |
-| **Açıklı API** | `npx playwright test --config=playwright.config.vulnerable.ts` | ~30+ FAIL (açıklar tespit edilir) |
+| **Güvenli API** | `npx playwright test` | 135 PASS, 1 SKIP |
+| **Açıklı API** | `npx playwright test --config=playwright.config.vulnerable.ts` | Çoğu test FAIL (açıklar tespit edilir) — dosya bazlı çalıştırınca her dosyanın `[EXPLOIT]` testleri net biçimde fail eder |
+
+> **Not:** Açıklı sunucuya karşı **tüm dosyalar tek seferde** çalıştırılırsa, sunucu testler arası state'i sıfırlamadığından (örn. şifre değiştiren bir test sonraki bir testin login'ini bozabilir) ek kademeli hatalar oluşabilir. Temiz, izole bir karşılaştırma için dosyaları tek tek çalıştırın.
 
 ### Ne Test Edilir?
 
@@ -54,6 +63,13 @@ JWT İleri   → Algorithm confusion, claim tampering, injection (9 test)
 Yanıt Analizi → Regex tarama, timing, headers (15 test)
 Stateful    → Logout, refresh token, flow bypass (10 test)
 Input Validation → Injection, tip karmaşası, payload, boundary (20 test)
+Mass Assignment (Derin) → Nested/array injection, prototype pollution (4 test)
+Shadow API  → Versiyon taraması, route parite, deprecated header (4 test)
+İş Mantığı  → Fiyat enjeksiyonu, currency confusion, referral farming (5 test)
+Webhook     → İmza doğrulama, replay, SSRF encoding bypass (4 test)
+Secrets     → Env/secret sızıntısı, debug endpoint (4 test)
+Rate Limit Bypass → IP/case/path varyasyonu ile lockout atlatma (5 test)
+HPP / CORS  → Parameter pollution, origin reflection (4 test)
 ```
 
 ---
@@ -71,6 +87,14 @@ Owasp-Api-Security-Tests-Playwright/
 ├── stateful-flow-security.spec.ts      # Durumsal akış testleri
 ├── input-validation-security.spec.ts   # Input validation testleri (20 test)
 │
+├── mass-assignment-deep.security.spec.ts     # Derin mass assignment / prototype pollution (4 test)
+├── shadow-api-discovery.security.spec.ts     # Shadow/zombie API keşfi (4 test)
+├── business-logic-abuse.security.spec.ts     # Fiyat/iş akışı manipülasyonu (5 test)
+├── webhook-security.security.spec.ts         # Inbound webhook imza/replay/SSRF (4 test)
+├── secrets-exposure.security.spec.ts         # Secret/env değişkeni sızıntısı (4 test)
+├── rate-limit-bypass.security.spec.ts        # Rate-limit/lockout atlatma teknikleri (5 test)
+├── parameter-pollution-cors.security.spec.ts # HTTP Parameter Pollution & CORS (4 test)
+│
 ├── playwright.config.ts                # Güvenli API konfigürasyonu (port 3000)
 ├── playwright.config.vulnerable.ts     # Açıklı API konfigürasyonu (port 3001)
 │
@@ -80,7 +104,7 @@ Owasp-Api-Security-Tests-Playwright/
 ├── api-server/
 │   ├── server.js                       # Güvenli API sunucusu
 │   ├── server-vulnerable.js            # Kasıtlı açıklı API sunucusu
-│   └── server-additions.js             # Ek endpoint referansları
+│   └── server-additions.js             # Eski endpoint taslakları (referans, çalışan sunuculara dahil değil)
 │
 ├── package.json
 └── TEST-REHBERI.md                     # Bu dosya
@@ -129,6 +153,13 @@ Kasıtlı olarak güvensiz yazılmıştır. Testler çalıştırıldığında g�
 | API10 – Güvensiz | Whitelist yok, XSS sanitizasyonu yok, open redirect |
 | Refresh Token | Token rotation yok — aynı token tekrar kullanılabilir |
 | GraphQL | Introspection açık, depth limit yok |
+| Mass Assignment (Derin) | Nested obje, `__proto__`/prototype pollution korumasız |
+| Shadow API | `/api/v1`, `/api/internal` gibi gölge route'lar açık, deprecated header yok |
+| İş Mantığı | Negatif/ondalık fiyat, currency override, sınırsız referral farming |
+| Webhook | İmza/replay koruması yok, SSRF filtresi alternatif IP encoding'lere karşı korumasız |
+| Secrets | `/__debug` üzerinden `process.env` dump'ı, hata mesajlarında secret sızıntısı |
+| Rate Limit | Login lockout/IP rate limit hiç yok — sınırsız brute-force |
+| HPP / CORS | Tekrarlanan parametre ile open-redirect bypass, wildcard CORS |
 
 ---
 
@@ -151,10 +182,12 @@ cd api-server && npm install && cd ..
 ### Temel Komutlar
 
 ```bash
-# Tüm testleri güvenli API ile çalıştır (105 PASS, 1 SKIP beklenir)
+# Tüm testleri güvenli API ile çalıştır (135 PASS, 1 SKIP beklenir)
 npx playwright test
 
-# Tüm testleri açıklı API ile çalıştır (açıklar tespit edilir)
+# Tüm testleri açıklı API ile çalıştır (açıklar tespit edilir; tek seferde
+# çalıştırıldığında state paylaşımı nedeniyle ek kademeli hatalar oluşabilir —
+# izole karşılaştırma için dosyaları tek tek çalıştırın)
 npx playwright test --config=playwright.config.vulnerable.ts
 
 # Belirli bir test dosyası
@@ -165,6 +198,13 @@ npx playwright test response-analysis-security.spec.ts
 npx playwright test stateful-flow-security.spec.ts
 npx playwright test input-validation-security.spec.ts
 npx playwright test owasp-api-top10.security.spec.ts
+npx playwright test mass-assignment-deep.security.spec.ts
+npx playwright test shadow-api-discovery.security.spec.ts
+npx playwright test business-logic-abuse.security.spec.ts
+npx playwright test webhook-security.security.spec.ts
+npx playwright test secrets-exposure.security.spec.ts
+npx playwright test rate-limit-bypass.security.spec.ts
+npx playwright test parameter-pollution-cors.security.spec.ts
 
 # Belirli bir test ID'si
 npx playwright test --grep "TC-BOLA-03"
@@ -598,6 +638,15 @@ Tek endpoint'i değil, birbirine bağlı işlem zincirlerini test eder. Logout �
 | TC-FLOW-STATE-09 | Silinmiş hesap token'ı ile erişim | Hesap yaşam döngüsü |
 | TC-FLOW-STATE-10 | Dondurulmuş hesap token'ı ile işlem | Hesap durumu kontrolü |
 
+**Not — Güvenli sunucuda raporlanan 1 SKIP bu testtir:**  
+`TC-FLOW-STATE-10`, dosya içindeki test sırasına bağlı bir nedenle kendini atlar (gerçek bir hata değildir):
+
+- `beforeAll()` içinde `user_b@test.com` için bir kez giriş yapılır ve `userBToken` tüm dosya boyunca tekrar kullanılır.
+- `TC-FLOW-STATE-03` testi, "şifre değişince diğer aktif oturumlar sonlanmalı" davranışını doğrularken `user_b`'nin şifresini geçici olarak değiştirip testin sonunda eski şifreye geri alır. Sunucu bu güvenlik özelliğini doğru uyguladığı için, şifre değişikliği o ana kadar `user_b` için verilmiş **tüm** token'ları (dosyanın başında `beforeAll()`'da alınan `userBToken` dahil) geçersiz kılar.
+- `TC-FLOW-STATE-10` çalıştığında, hesabı dondurmadan önce `userBToken` ile bir ön kontrol (`beforeFreeze`) yapar; bu token artık geçersiz olduğu için kontrol başarısız olur ve test, ilgisiz bir hata fırlatmak yerine `test.skip()` ile kendini güvenli biçimde atlar.
+
+Kısacası: skip, `TC-FLOW-STATE-03`'ün test ettiği "şifre değişince oturumlar iptal olmalı" özelliğinin doğru çalışmasının dolaylı bir sonucudur — sunucu tarafında bir zafiyet veya test suite'inde bir hata değildir.
+
 ---
 
 ### 5.7 `input-validation-security.spec.ts` — Input Doğrulama (20 Test)
@@ -695,6 +744,139 @@ POST /api/auth/login
 
 **Neden Önemli?**  
 Negatif miktar ile alışveriş yapılarak fiyat negatife çekilebilir ya da muhasebe sistemi bozulabilir.
+
+---
+
+### 5.8 `mass-assignment-deep.security.spec.ts` — Mass Assignment (Derin) (4 Test)
+
+**Kapsadığı Zafiyet:** OWASP API3 — Broken Object Property Level Authorization (derinleştirilmiş kapsam)
+
+**Nedir?**  
+`owasp-api-top10.security.spec.ts` içindeki temel mass-assignment testleri sadece düz (flat) alanları (`role`, `isAdmin`) hedefler. Bu dosya daha sofistike payload şekillerini test eder: nested object injection, array tabanlı injection, prototype pollution ve PATCH whitelist bypass.
+
+| Test ID | Test Adı | Beklenen |
+|---------|----------|----------|
+| TC-MASS-01 | `[EXPLOIT]` İç içe (nested) obje (`profile.role`) ile rol yükseltme | `role` değişmemeli, admin endpoint 403 |
+| TC-MASS-02 | `[EXPLOIT]` Sepet kalemine gizli `price` alanı sokma | Katalog fiyatı (29.99) korunmalı |
+| TC-MASS-03 | `[EXPLOIT]` `__proto__` injection ile prototype pollution | `role` değişmemeli, sunucu sağlıklı kalmalı |
+| TC-MASS-04 | `[EXPLOIT]` PATCH ile whitelist dışı alanlar (`isAdmin`, `credits`, `verified`) | Tümü sessizce yok sayılmalı |
+
+```js
+// TC-MASS-03: JSON.parse, object-literal syntax'ın aksine "__proto__"'yu
+// normal bir own-property olarak oluşturur — gerçek saldırgan payload'ını taklit eder.
+JSON.parse('{"name":"x","__proto__":{"role":"admin","isAdmin":true}}')
+```
+
+---
+
+### 5.9 `shadow-api-discovery.security.spec.ts` — Shadow/Zombie API Keşfi (4 Test)
+
+**Kapsadığı Zafiyet:** OWASP API9 — Improper Inventory Management (derinleştirilmiş kapsam)
+
+**Nedir?**  
+Belgelenmemiş, unutulmuş veya "geçici" amaçla eklenip kaldırılmamış endpoint'lerin (shadow/zombie API) tespiti. Yaygın versiyon/önek taraması, sunucular arası route parite denetimi ve deprecated-header kontrolünü kapsar.
+
+| Test ID | Test Adı | Beklenen |
+|---------|----------|----------|
+| TC-SHADOW-01 | `[EXPLOIT]` Yaygın versiyon/önek prefix taraması (`/v1`, `/v2`, `/api/internal`...) | Hiçbiri 200 dönmemeli |
+| TC-SHADOW-02 | `[EXPLOIT]` server-vulnerable.js'deki gölge path aileleri server.js'de referans edilmiş olmalı | Unutulmuş envanter boşluğu olmamalı |
+| TC-SHADOW-03 | `[EXPLOIT]` Swagger/OpenAPI şema dosyaları (spesifik path) | 401/403/404 |
+| TC-SHADOW-04 | `[EXPLOIT]` Hâlâ 200 dönen eski endpoint Deprecation/Sunset header'ı taşımalı | Header mevcut veya 404/410 |
+
+---
+
+### 5.10 `business-logic-abuse.security.spec.ts` — İş Mantığı İstismarı (5 Test)
+
+**Kapsadığı Zafiyet:** OWASP API6 — Unrestricted Access to Sensitive Business Flows (derinleştirilmiş kapsam)
+
+**Nedir?**  
+`owasp-api-top10.security.spec.ts`'deki temel iş akışı testlerinin (race condition, self-referral, negatif miktar) ötesinde, e-ticaret/fintech senaryolarında fiyat ve iş akışı manipülasyonuna odaklanır.
+
+| Test ID | Test Adı | Beklenen |
+|---------|----------|----------|
+| TC-BIZ-01 | `[EXPLOIT]` Negatif/ondalık taşması fiyat enjeksiyonu | Katalog fiyatı korunmalı |
+| TC-BIZ-02 | `[EXPLOIT]` Client'tan gelen `totalPrice` override | Server hesaplaması (59.98) korunmalı |
+| TC-BIZ-03 | `[EXPLOIT]` Currency confusion (`currency: "JPY"`) | Settlement currency sabit USD olmalı |
+| TC-BIZ-04 | `[EXPLOIT]` Sipariş durumu PATCH ile doğrudan `completed` | Reddedilmeli, durum `created` kalmalı |
+| TC-BIZ-05 | `[EXPLOIT]` Referral bonusu zincirleme talep (chained farming) | İkinci/üçüncü talep reddedilmeli |
+
+---
+
+### 5.11 `webhook-security.security.spec.ts` — Webhook Güvenliği (4 Test)
+
+**Kapsadığı Zafiyetler:** OWASP API7 — SSRF + API10 — Unsafe Consumption of APIs
+
+**Nedir?**  
+Repodaki mevcut dış-URL-kaydı webhook testlerinin ötesinde, GELEN (inbound) webhook isteklerine özgü riskleri test eder: HMAC imza doğrulama, replay attack ve SSRF filtresinin alternatif IP encoding'leri ile atlatılması.
+
+| Test ID | Test Adı | Beklenen |
+|---------|----------|----------|
+| TC-WEBHOOK-01 | `[EXPLOIT]` İmzasız webhook isteği | 401 |
+| TC-WEBHOOK-02 | `[EXPLOIT]` Geçersiz/yanlış HMAC imzası | 401 |
+| TC-WEBHOOK-03 | `[EXPLOIT]` Geçerli payload'ın replay'i | İlk istek 200, replay ≠ 200 |
+| TC-WEBHOOK-04 | `[EXPLOIT]` Decimal/hex/octal/IPv6-mapped IP encoding ile SSRF bypass | Tümü 400 |
+
+```js
+// TC-WEBHOOK-04 örnek bypass payload'ları:
+"http://2130706433/admin"    // decimal — 127.0.0.1
+"http://0x7f000001/"          // hex — 127.0.0.1
+"http://0177.0.0.1/"          // octal — 127.0.0.1
+"http://[::ffff:127.0.0.1]/"  // IPv6-mapped IPv4
+```
+
+---
+
+### 5.12 `secrets-exposure.security.spec.ts` — Secret/Anahtar İfşası (4 Test)
+
+**Kapsadığı Zafiyet:** OWASP API8 — Security Misconfiguration
+
+**Nedir?**  
+`response-analysis-security.spec.ts`'deki temel hassas-veri pattern eşleştirmesinin ötesinde, gizli anahtar/ortam değişkeni sızıntısına ve debug/iç bilgi açığa çıkmasına odaklanır.
+
+| Test ID | Test Adı | Beklenen |
+|---------|----------|----------|
+| TC-SECRET-01 | `[EXPLOIT]` Geniş endpoint taraması — API/AWS key, DB connection string | Hiçbir endpoint sızdırmamalı |
+| TC-SECRET-02 | `[EXPLOIT]` Hata mesajlarında .env değişken adı/secret değeri | Sızıntı olmamalı |
+| TC-SECRET-03 | `[EXPLOIT]` `/__debug` endpoint'i | 404, env dump'ı yok |
+| TC-SECRET-04 | `[EXPLOIT]` Header tabanlı iç bilgi sızıntısı (`X-Powered-By` vb.) | Tümü `undefined` |
+
+---
+
+### 5.13 `rate-limit-bypass.security.spec.ts` — Rate Limit Atlatma (5 Test)
+
+**Kapsadığı Zafiyet:** OWASP API4 — Unrestricted Resource Consumption (derinleştirilmiş kapsam)
+
+**Nedir?**  
+`owasp-api-top10.security.spec.ts`'deki temel rate-limit testinin (TC-CONS-03) ötesinde, gerçek istemcilerin kullandığı yaygın rate-limit/lockout atlatma tekniklerine odaklanır.
+
+| Test ID | Test Adı | Beklenen |
+|---------|----------|----------|
+| TC-RLB-01 | `[EXPLOIT]` `X-Forwarded-For` sahteciliği ile IP bazlı rate limit atlatma | En az 1 istek 429 |
+| TC-RLB-02 | `[EXPLOIT]` Email case değişimi ile lockout sayacı sıfırlama | Lockout case-insensitive olmalı |
+| TC-RLB-03 | `[EXPLOIT]` Trailing slash / path case ile route-level lockout atlatma | Hâlâ 429 |
+| TC-RLB-04 | `[EXPLOIT]` `X-Real-IP` / `X-Client-IP` sahteciliği | En az 1 istek 429 |
+| TC-RLB-05 | `[EXPLOIT]` Content-Type değişimi ile credential-guessing oracle'ı yeniden açma | 401 değil (oracle geri açılmamalı) |
+
+**Neden Önemli?**  
+express-rate-limit'in varsayılan `keyGenerator`'ı `req.ip` kullanır; `trust proxy` ayarlanmadığı sürece `X-Forwarded-For` gibi başlıklar tamamen yok sayılır — bu testler bunu doğrular.
+
+---
+
+### 5.14 `parameter-pollution-cors.security.spec.ts` — HPP & CORS (4 Test)
+
+**Kapsadığı Zafiyet:** OWASP API8 — Security Misconfiguration
+
+**Nedir?**  
+`owasp-api-top10.security.spec.ts`'deki temel CORS wildcard (TC-MISCONF-04) ve open-redirect (TC-UNSAFE-03) testlerinin ötesinde, HTTP Parameter Pollution (HPP) ile doğrulama atlatma ve CORS origin yansıtma (reflection) zafiyetlerine odaklanır.
+
+| Test ID | Test Adı | Beklenen |
+|---------|----------|----------|
+| TC-HPP-01 | `[EXPLOIT]` Tekrarlanan `redirect` query parametresi ile open-redirect bypass | 302 ise dış host yok, aksi halde 400 |
+| TC-HPP-02 | `[EXPLOIT]` Tekrarlanan JSON key (farklı tip) ile fiyat bozma | 201, katalog fiyatı (29.99) korunmalı |
+| TC-CORS-01 | `[EXPLOIT]` `Origin: null` ile ACAO elde etme | ACAO ≠ `"null"` |
+| TC-CORS-02 | `[EXPLOIT]` Keyfi origin yansıtma (reflection) | ACAO ≠ `*` ve ≠ saldırgan origin |
+
+**Not:** Playwright'ın `APIRequestContext.get()` metodu varsayılan olarak yönlendirmeleri (redirect) otomatik takip eder; TC-HPP-01 bu yüzden `maxRedirects: 0` kullanır — aksi halde 302 yanıtı gizlenip hedef sayfanın durum koduna (örn. 404) bakılmış olur.
 
 ---
 
@@ -803,6 +985,36 @@ Negatif miktar ile alışveriş yapılarak fiyat negatife çekilebilir ya da muh
 | TC-INP-18 | input-validation | Negatif miktar — cart | API6 |
 | TC-INP-19 | input-validation | Sıfır miktar — cart | API6 |
 | TC-INP-20 | input-validation | String miktar — cart | API6 |
+| TC-MASS-01 | mass-assignment-deep | Nested object injection — rol | API3 |
+| TC-MASS-02 | mass-assignment-deep | Array injection — gizli price | API3 |
+| TC-MASS-03 | mass-assignment-deep | `__proto__` prototype pollution | API3 |
+| TC-MASS-04 | mass-assignment-deep | PATCH whitelist bypass | API3 |
+| TC-SHADOW-01 | shadow-api-discovery | Versiyon/önek taraması | API9 |
+| TC-SHADOW-02 | shadow-api-discovery | Sunucular arası route parite | API9 |
+| TC-SHADOW-03 | shadow-api-discovery | Swagger/OpenAPI şema dosyaları | API9 |
+| TC-SHADOW-04 | shadow-api-discovery | Deprecated header kontrolü | API9 |
+| TC-BIZ-01 | business-logic-abuse | Negatif/ondalık fiyat enjeksiyonu | API6 |
+| TC-BIZ-02 | business-logic-abuse | Client totalPrice override | API6 |
+| TC-BIZ-03 | business-logic-abuse | Currency confusion | API6 |
+| TC-BIZ-04 | business-logic-abuse | Sipariş durumu PATCH manipülasyonu | API6 |
+| TC-BIZ-05 | business-logic-abuse | Referral zincirleme istismarı | API6 |
+| TC-WEBHOOK-01 | webhook-security | İmzasız webhook isteği | API10 |
+| TC-WEBHOOK-02 | webhook-security | Geçersiz HMAC imzası | API10 |
+| TC-WEBHOOK-03 | webhook-security | Replay attack | API10 |
+| TC-WEBHOOK-04 | webhook-security | SSRF — IP encoding bypass | API7 |
+| TC-SECRET-01 | secrets-exposure | Geniş endpoint taraması | API8 |
+| TC-SECRET-02 | secrets-exposure | Hata mesajı .env sızıntısı | API8 |
+| TC-SECRET-03 | secrets-exposure | `/__debug` env dump | API8 |
+| TC-SECRET-04 | secrets-exposure | Header tabanlı bilgi sızıntısı | API8 |
+| TC-RLB-01 | rate-limit-bypass | X-Forwarded-For sahteciliği | API4 |
+| TC-RLB-02 | rate-limit-bypass | Email case ile lockout atlatma | API4 |
+| TC-RLB-03 | rate-limit-bypass | Trailing slash/path case atlatma | API4 |
+| TC-RLB-04 | rate-limit-bypass | X-Real-IP/X-Client-IP sahteciliği | API4 |
+| TC-RLB-05 | rate-limit-bypass | Content-Type ile oracle yeniden açma | API4 |
+| TC-HPP-01 | parameter-pollution-cors | HPP ile open-redirect bypass | API8 |
+| TC-HPP-02 | parameter-pollution-cors | Tekrarlanan JSON key — type confusion | API8 |
+| TC-CORS-01 | parameter-pollution-cors | Origin: null ile CORS atlatma | API8 |
+| TC-CORS-02 | parameter-pollution-cors | Keyfi origin yansıtma | API8 |
 
 ---
 
@@ -812,15 +1024,15 @@ Negatif miktar ile alışveriş yapılarak fiyat negatife çekilebilir ya da muh
 |----------------|----------|-------------|----------------|
 | **API1** — BOLA | Nesne seviyesi yetki | 11 | bola, jwt (TC-JWT-06), response (TC-RESP-14) |
 | **API2** — Broken Auth | Kimlik doğrulama | 26 | bola, owasp-top10, graphql, jwt, response, stateful |
-| **API3** — Property Auth | Alan seviyesi yetki | 5 | owasp-top10, response |
-| **API4** — Tüketim | Kaynak tüketimi | 10 | owasp-top10, graphql, input-validation |
+| **API3** — Property Auth | Alan seviyesi yetki | 9 | owasp-top10, response, mass-assignment-deep |
+| **API4** — Tüketim | Kaynak tüketimi | 15 | owasp-top10, graphql, input-validation, rate-limit-bypass |
 | **API5** — Function Auth | Fonksiyon seviyesi yetki | 3 | owasp-top10 |
-| **API6** — Business Flow | İş akışı + input validation | 22 | owasp-top10, stateful, input-validation |
-| **API7** — SSRF | Server-side istek sahteciliği | 6 | owasp-top10 |
-| **API8** — Misconfiguration | Güvenlik yanlış yapılandırması | 16 | owasp-top10, graphql, response |
-| **API9** — Inventory | Envanter yönetimi | 2 | owasp-top10 |
-| **API10** — Unsafe Consump. | Güvensiz API tüketimi | 4 | owasp-top10, input-validation |
-| **Toplam** | | **105 PASS + 1 SKIP** | **7 dosya** |
+| **API6** — Business Flow | İş akışı + input validation | 27 | owasp-top10, stateful, input-validation, business-logic-abuse |
+| **API7** — SSRF | Server-side istek sahteciliği | 7 | owasp-top10, webhook-security |
+| **API8** — Misconfiguration | Güvenlik yanlış yapılandırması | 24 | owasp-top10, graphql, response, secrets-exposure, parameter-pollution-cors |
+| **API9** — Inventory | Envanter yönetimi | 6 | owasp-top10, shadow-api-discovery |
+| **API10** — Unsafe Consump. | Güvensiz API tüketimi | 7 | owasp-top10, input-validation, webhook-security |
+| **Toplam** | | **135 PASS + 1 SKIP** | **14 dosya** |
 
 ---
 
@@ -857,6 +1069,14 @@ npx playwright show-report
 | TC-GQL-01/02 | Introspection açık | Şema ifşa ediliyor |
 | TC-FLOW-STATE-01/02 | Logout işlevsiz | Token blacklist yok |
 | TC-FLOW-STATE-04 | Rotation yok | Aynı refresh token tekrar kullanılıyor |
+| TC-MASS-01/02/03/04 | Mass assignment (derin) | Nested/array/`__proto__` payload'ları filtrelenmiyor |
+| TC-SHADOW-01 | Shadow API açık | `/v1`, `/api/internal` gibi route'lar erişilebilir |
+| TC-BIZ-01/02/03/04/05 | İş mantığı kontrolü yok | Fiyat/currency/durum client tarafından belirleniyor |
+| TC-WEBHOOK-01/02/03 | İmza/replay koruması yok | Webhook isteği doğrulamadan kabul ediliyor |
+| TC-WEBHOOK-04 | SSRF filtresi yok | Decimal/hex/octal/IPv6-mapped IP'ler kabul ediliyor |
+| TC-SECRET-01/03 | Debug/env sızıntısı | `/__debug` `process.env` döküyor |
+| TC-RLB-01/02/03/04/05 | Rate limit/lockout yok | Sınırsız brute-force mümkün |
+| TC-HPP-01 | Open-redirect filtresi yok | HPP ile dış URL'e yönlendirme |
 
 ---
 

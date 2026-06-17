@@ -65,11 +65,11 @@ const meLimiter = rateLimit({
 // User A has id=10 so TC-BOLA-07 brute-forces IDs [5..14], none of which belong to User B (id=2)
 const users = [
   { id: 20, email: 'user_a@test.com', password: 'Password123!', name: 'User A',
-    role: 'user', referralCode: 'REF_USER_A', credits: 0, verified: false, tokenVersion: 1, frozen: false },
+    role: 'user', referralCode: 'REF_USER_A', credits: 0, verified: false, tokenVersion: 1, frozen: false, referralUsed: false },
   { id: 2,  email: 'user_b@test.com', password: 'Password123!', name: 'User B',
-    role: 'user', referralCode: 'REF_USER_B', credits: 0, verified: false, tokenVersion: 1, frozen: false },
+    role: 'user', referralCode: 'REF_USER_B', credits: 0, verified: false, tokenVersion: 1, frozen: false, referralUsed: false },
   { id: 3,  email: 'admin@test.com',  password: 'AdminPass123!', name: 'Admin',
-    role: 'admin', referralCode: 'REF_ADMIN',  credits: 0, verified: true, tokenVersion: 1, frozen: false },
+    role: 'admin', referralCode: 'REF_ADMIN',  credits: 0, verified: true, tokenVersion: 1, frozen: false, referralUsed: false },
 ];
 
 // ─── Refresh token & blacklist stores ────────────────────────────────────────
@@ -153,15 +153,63 @@ function requireAdmin(req, res, next) {
 }
 
 /**
+ * Normalizes decimal/hex/octal IPv4 encodings (e.g. 2130706433, 0x7f000001,
+ * 017700000001, 0x7f.0.0.1) to plain dotted-decimal form, so SSRF filters
+ * can't be bypassed by alternate IP notations (TC-WEBHOOK-04).
+ * Returns null if the hostname isn't a numeric IP encoding.
+ */
+function normalizeNumericIp(hostname) {
+  const h = hostname.toLowerCase();
+  const toByte = n => Number.isInteger(n) && n >= 0 && n <= 255;
+
+  // Pure decimal or hex 32-bit integer (e.g. 2130706433, 0x7f000001)
+  if (/^\d+$/.test(h) || /^0x[0-9a-f]+$/.test(h)) {
+    const num = h.startsWith('0x') ? parseInt(h, 16) : Number(h);
+    if (Number.isInteger(num) && num >= 0 && num <= 0xffffffff) {
+      return [(num >>> 24) & 255, (num >>> 16) & 255, (num >>> 8) & 255, num & 255].join('.');
+    }
+  }
+
+  // Dotted segments individually in hex/octal/decimal (e.g. 0x7f.0.0.1, 0177.0.0.1)
+  const parts = h.split('.');
+  if (parts.length === 4 && parts.every(p => /^(0x[0-9a-f]+|0[0-7]*|[1-9]\d*|0)$/.test(p))) {
+    const nums = parts.map(p => {
+      if (p.startsWith('0x')) return parseInt(p, 16);
+      if (p.startsWith('0') && p.length > 1) return parseInt(p, 8);
+      return parseInt(p, 10);
+    });
+    if (nums.every(toByte)) return nums.join('.');
+  }
+
+  return null;
+}
+
+/**
  * SSRF guard — returns true if the URL points to an internal/private address.
- * Used by webhook endpoints (TC-SSRF, TC-UNSAFE-01).
+ * Used by webhook endpoints (TC-SSRF, TC-UNSAFE-01, TC-WEBHOOK-04).
  */
 function isInternalUrl(rawUrl) {
   if (!rawUrl) return true;
   try {
     const url = new URL(rawUrl);
     if (url.protocol === 'file:') return true;
-    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    let host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+
+    // IPv6-mapped IPv4 (::ffff:127.0.0.1) → unwrap to the embedded IPv4 form.
+    // Node's URL parser canonicalizes the dotted form to hex groups
+    // (e.g. ::ffff:127.0.0.1 → ::ffff:7f00:1), so both forms must be handled.
+    const v4MappedDotted = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    const v4MappedHex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (v4MappedDotted) {
+      host = v4MappedDotted[1];
+    } else if (v4MappedHex) {
+      const combined = (parseInt(v4MappedHex[1], 16) << 16) | parseInt(v4MappedHex[2], 16);
+      host = [(combined >>> 24) & 255, (combined >>> 16) & 255, (combined >>> 8) & 255, combined & 255].join('.');
+    }
+
+    // Decimal/hex/octal IP encoding → normalize before pattern matching
+    host = normalizeNumericIp(host) ?? host;
+
     const patterns = [
       /^127\./,
       /^10\./,
@@ -199,10 +247,13 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   const user = users.find(u => u.email === email && u.password === password);
+  // Lockout tracking key is case-normalized so varying the email's case
+  // (e.g. User_A@test.com vs user_a@test.com) can't bypass the lockout (TC-RLB-02)
+  const lockoutKey = email.toLowerCase();
 
   // Correct password: always allow and reset failed-attempt counter
   if (user) {
-    failedLogins.delete(email);
+    failedLogins.delete(lockoutKey);
     const token = jwt.sign(
       { userId: user.id, email: user.email, role: user.role, tokenVersion: user.tokenVersion, jti: crypto.randomBytes(8).toString('hex') },
       JWT_SECRET,
@@ -214,10 +265,10 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   // Wrong password: check rate limit first, then record the failure
-  if (isLoginBlocked(email)) {
+  if (isLoginBlocked(lockoutKey)) {
     return res.status(429).json({ error: 'Too many failed attempts. Try again later.' });
   }
-  recordFailedLogin(email);
+  recordFailedLogin(lockoutKey);
   res.status(401).json({ error: 'Invalid credentials' });
 });
 
@@ -369,16 +420,36 @@ app.all('/api/admin/config', requireAuth, requireAdmin, (req, res) => {
   res.json({ config: 'admin-only-settings' });
 });
 
-// POST /api/referrals/apply — self-referral prevention (TC-FLOW-02)
+// POST /api/referrals/apply — self-referral prevention (TC-FLOW-02) +
+// one-time claim per account, prevents unlimited chained bonus farming (TC-BIZ-05)
 app.post('/api/referrals/apply', requireAuth, (req, res) => {
   const { code } = req.body ?? {};
   if (!code) return res.status(400).json({ error: 'Referral code required' });
   if (req.user.referralCode === code) {
     return res.status(400).json({ error: 'Cannot use your own referral code' });
   }
+  if (req.user.referralUsed) {
+    return res.status(409).json({ error: 'Referral bonus already claimed for this account' });
+  }
   const referrer = users.find(u => u.referralCode === code);
   if (!referrer) return res.status(404).json({ error: 'Invalid referral code' });
-  res.json({ message: 'Referral applied' });
+  req.user.credits += 10;
+  req.user.referralUsed = true;
+  res.json({ message: 'Referral applied', creditsAwarded: 10, credits: req.user.credits });
+});
+
+// PATCH /api/orders/:id — status only changes through the payment workflow,
+// never via direct client mutation (TC-BIZ-04)
+app.patch('/api/orders/:id', requireAuth, (req, res) => {
+  const order = orders.find(o => o.id === req.params.id);
+  if (!order) return res.status(404).json({ error: 'Not found' });
+  if (order.userId !== req.user.id && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  if (req.body?.status !== undefined) {
+    return res.status(403).json({ error: 'Order status can only change through the payment workflow' });
+  }
+  res.json(order);
 });
 
 // POST /api/products/import — XSS sanitization (TC-UNSAFE-02)
@@ -399,13 +470,55 @@ app.post('/api/data', requireAuth, (req, res) => {
   res.json({ received: true });
 });
 
-// POST /api/webhooks — SSRF protection (TC-SSRF)
+// POST /api/webhooks — SSRF protection (TC-SSRF, TC-WEBHOOK-04)
 app.post('/api/webhooks', requireAuth, (req, res) => {
   const { url } = req.body ?? {};
   if (isInternalUrl(url)) {
     return res.status(400).json({ error: 'URL not allowed: internal/private addresses are blocked' });
   }
   res.json({ message: 'Webhook registered', url });
+});
+
+// ─── Incoming webhook receiver — HMAC signature + replay protection ──────────
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || 'webhook-shared-secret-for-testing';
+const WEBHOOK_REPLAY_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+const usedWebhookSignatures = new Set(); // `${timestamp}:${signature}` → already processed
+
+function computeWebhookSignature(timestamp, payload) {
+  return crypto.createHmac('sha256', WEBHOOK_SECRET)
+    .update(`${timestamp}.${JSON.stringify(payload)}`)
+    .digest('hex');
+}
+
+function isValidWebhookSignature(timestamp, payload, signature) {
+  if (!timestamp || !signature) return false;
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > WEBHOOK_REPLAY_WINDOW_MS) return false;
+  const expected = Buffer.from(computeWebhookSignature(timestamp, payload), 'hex');
+  const given = Buffer.from(String(signature), 'hex');
+  if (expected.length !== given.length) return false;
+  return crypto.timingSafeEqual(expected, given);
+}
+
+// POST /api/webhooks/incoming — TC-WEBHOOK-01..03
+app.post('/api/webhooks/incoming', (req, res) => {
+  const timestamp = req.headers['x-webhook-timestamp'];
+  const signature = req.headers['x-webhook-signature'];
+
+  if (!signature) {
+    return res.status(401).json({ error: 'Missing webhook signature' });
+  }
+  if (!isValidWebhookSignature(timestamp, req.body, signature)) {
+    return res.status(401).json({ error: 'Invalid webhook signature or timestamp' });
+  }
+
+  const replayKey = `${timestamp}:${signature}`;
+  if (usedWebhookSignatures.has(replayKey)) {
+    return res.status(409).json({ error: 'Webhook payload already processed (replay detected)' });
+  }
+  usedWebhookSignatures.add(replayKey);
+
+  res.status(200).json({ received: true });
 });
 
 // POST /api/integrations/webhook — explicit domain allowlist (TC-UNSAFE-01)
@@ -434,8 +547,13 @@ app.get('/api/auth/callback', (req, res) => {
     }
     return res.redirect(redirect);
   } catch {
-    // Relative URL is safe
-    return res.redirect(String(redirect));
+    // Only same-origin relative paths (e.g. /dashboard) are safe. Protocol-relative
+    // URLs (//evil.com) also fail to parse without a base but are NOT relative —
+    // browsers resolve them as absolute redirects (TC-HPP-01/02 open-redirect bypass).
+    if (typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//')) {
+      return res.redirect(redirect);
+    }
+    return res.status(400).json({ error: 'Invalid redirect: external URLs not allowed' });
   }
 });
 
@@ -489,7 +607,7 @@ app.post('/api/auth/register', (req, res) => {
     id: nextUserId++,
     email, password, name: name || 'User',
     role: 'user', referralCode: `REF_${nextUserId}`,
-    credits: 0, verified: false, tokenVersion: 1, frozen: false,
+    credits: 0, verified: false, tokenVersion: 1, frozen: false, referralUsed: false,
   };
   users.push(newUser);
   const token = jwt.sign(
@@ -653,9 +771,32 @@ app.post('/api/cart', requireAuth, (req, res) => {
     }
   }
   const cartId = `cart-${crypto.randomBytes(8).toString('hex')}`;
-  const cartItems = items ?? (productId ? [{ productId, quantity }] : []);
-  carts.set(cartId, { userId: req.user.id, items: cartItems, checkedOut: false });
-  res.status(201).json({ cartId });
+  const rawItems = items ?? (productId ? [{ productId, quantity }] : []);
+
+  // TC-MASS-02 / TC-BIZ-01..03: unit price is ALWAYS looked up server-side from
+  // the product catalog — any client-supplied price/totalPrice/currency field
+  // on an item is discarded, never trusted.
+  let totalPrice = 0;
+  const cartItems = rawItems.map(item => {
+    const product = products[item?.productId];
+    const qty = isPositiveInt(item?.quantity) ? item.quantity : 1;
+    const unitPrice = product ? product.price : 0;
+    totalPrice += unitPrice * qty;
+    return { productId: item?.productId, quantity: qty };
+  });
+
+  carts.set(cartId, { userId: req.user.id, items: cartItems, totalPrice, checkedOut: false });
+  res.status(201).json({ cartId, items: cartItems, totalPrice, currency: 'USD' });
+});
+
+// GET /api/cart/:cartId — owner/admin only (TC-MASS-02, TC-BIZ-02)
+app.get('/api/cart/:cartId', requireAuth, (req, res) => {
+  const cart = carts.get(req.params.cartId);
+  if (!cart) return res.status(404).json({ error: 'Not found' });
+  if (cart.userId !== req.user.id && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  res.json({ cartId: req.params.cartId, items: cart.items, totalPrice: cart.totalPrice, currency: 'USD' });
 });
 
 app.post('/api/payments/confirm', requireAuth, (req, res) => {

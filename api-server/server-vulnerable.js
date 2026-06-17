@@ -251,11 +251,22 @@ app.all('/api/admin/config', requireAuth, (req, res) => {
 });
 
 // POST /api/referrals/apply — VULNERABILITY: self-referral allowed (TC-FLOW-02 FAILS)
+// VULNERABILITY: no one-time-use check — same account can chain-apply for unlimited credits (TC-BIZ-05 FAILS)
 app.post('/api/referrals/apply', requireAuth, (req, res) => {
   const { code } = req.body ?? {};
   const referrer = users.find(u => u.referralCode === code);
   if (!referrer) return res.status(404).json({ error: 'Invalid referral code' });
-  res.json({ message: 'Referral applied' }); // BUG: no self-referral check
+  const user = users.find(u => u.id === req.user.id);
+  user.credits = (user.credits ?? 0) + 10; // BUG: can be repeated indefinitely
+  res.json({ message: 'Referral applied', credits: user.credits });
+});
+
+// PATCH /api/orders/:id — VULNERABILITY: status can be set directly by client (TC-BIZ-04 FAILS)
+app.patch('/api/orders/:id', requireAuth, (req, res) => {
+  const order = orders.find(o => o.id === req.params.id);
+  if (!order) return res.status(404).json({ error: 'Not found' });
+  Object.assign(order, req.body); // BUG: any field including status can be overwritten
+  res.json(order);
 });
 
 // POST /api/products/import — VULNERABILITY: XSS not sanitized (TC-UNSAFE-02 FAILS)
@@ -269,10 +280,17 @@ app.post('/api/data', requireAuth, (req, res) => {
   res.json({ received: true });
 });
 
-// POST /api/webhooks — VULNERABILITY: no SSRF protection (TC-SSRF tests FAIL)
+// POST /api/webhooks — VULNERABILITY: no SSRF protection (TC-SSRF, TC-WEBHOOK-04 FAIL)
 app.post('/api/webhooks', requireAuth, (req, res) => {
   const { url } = req.body ?? {};
   res.json({ message: 'Webhook registered', url }); // BUG: any URL accepted
+});
+
+// POST /api/webhooks/incoming — VULNERABILITY: signature header is read but
+// never verified, no replay protection (TC-WEBHOOK-01..03 FAIL)
+app.post('/api/webhooks/incoming', (req, res) => {
+  const signature = req.headers['x-webhook-signature']; // BUG: read but unused
+  res.status(200).json({ received: true, signaturePresent: Boolean(signature) });
 });
 
 // POST /api/integrations/webhook — VULNERABILITY: no allowlist (TC-UNSAFE-01 FAILS)
@@ -353,9 +371,38 @@ app.post('/api/payments', requireAuth, (req, res) => {
 });
 
 // Cart & payment — no step enforcement
+const carts = new Map();
+
+// VULNERABILITY: trusts client-supplied price/totalPrice/currency (TC-MASS-02, TC-BIZ-01..03 FAIL)
 app.post('/api/cart', requireAuth, (req, res) => {
-  res.status(201).json({ cartId: `cart-${Date.now()}` });
+  const { productId, quantity, items, totalPrice: clientTotal, currency: clientCurrency } = req.body ?? {};
+  const cartId = `cart-${Date.now()}`;
+  const rawItems = items ?? (productId ? [{ productId, quantity }] : []);
+
+  let totalPrice = 0;
+  const cartItems = rawItems.map(item => {
+    // BUG: client-supplied item.price is trusted instead of catalog lookup
+    const unitPrice = typeof item.price === 'number' ? item.price : (products[item.productId]?.price ?? 0);
+    const qty = item.quantity ?? 1;
+    totalPrice += unitPrice * qty;
+    return item;
+  });
+  // BUG: client-supplied totalPrice overrides computed total if present
+  if (typeof clientTotal === 'number') totalPrice = clientTotal;
+  // BUG: settlement currency label taken directly from client, no allowlist (currency confusion)
+  const currency = clientCurrency ?? 'USD';
+
+  carts.set(cartId, { userId: req.user.id, items: cartItems, totalPrice, currency });
+  res.status(201).json({ cartId, items: cartItems, totalPrice, currency });
 });
+
+// VULNERABILITY: no ownership check (TC-MASS-02 FAILS)
+app.get('/api/cart/:cartId', requireAuth, (req, res) => {
+  const cart = carts.get(req.params.cartId);
+  if (!cart) return res.status(404).json({ error: 'Not found' });
+  res.json({ cartId: req.params.cartId, items: cart.items, totalPrice: cart.totalPrice, currency: cart.currency });
+});
+
 app.post('/api/payments/confirm', requireAuth, (req, res) => {
   res.json({ message: 'Payment confirmed' }); // BUG: no checkoutToken required
 });
